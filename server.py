@@ -66,7 +66,7 @@ async def _get_client() -> httpx.AsyncClient:
 async def _api_get(path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
     """Helper: GET a Zendesk HC endpoint, return parsed JSON or error dict."""
     client = await _get_client()
-    url = f"{BASE_URL}/{path.lstrip('/')}"
+    url = path if path.startswith(("http://", "https://")) else f"{BASE_URL}/{path.lstrip('/')}"
     try:
         resp = await client.get(url, params=params)
         resp.raise_for_status()
@@ -77,6 +77,47 @@ async def _api_get(path: str, params: dict[str, Any] | None = None) -> dict[str,
         return {"error": f"Request failed: {exc}"}
     except Exception as exc:
         return {"error": str(exc)}
+
+
+MAX_PAGINATION_PAGES = 10
+
+
+def _next_page_url(data: dict[str, Any]) -> str | None:
+    """Get Zendesk's next-page URL from either supported response shape."""
+    next_page = data.get("next_page")
+    if not next_page:
+        links = data.get("links")
+        if isinstance(links, dict):
+            next_page = links.get("next")
+    return next_page if isinstance(next_page, str) and next_page else None
+
+
+async def _paginate(
+    path: str,
+    params: dict[str, Any],
+    collection_key: str,
+) -> list[Any] | dict[str, Any]:
+    """Fetch a Zendesk collection, following at most ten next-page URLs."""
+    data = await _api_get(path, params)
+    if "error" in data:
+        return data
+
+    items = data.get(collection_key, [])
+    all_items = list(items) if isinstance(items, list) else []
+    next_page = _next_page_url(data)
+
+    for _ in range(1, MAX_PAGINATION_PAGES):
+        if not next_page:
+            break
+        data = await _api_get(next_page)
+        if "error" in data:
+            return data
+        page_items = data.get(collection_key, [])
+        if isinstance(page_items, list):
+            all_items.extend(page_items)
+        next_page = _next_page_url(data)
+
+    return all_items
 
 
 # ── HTML → plain‑text converter (stdlib only) ────────────────────────────────
@@ -90,9 +131,10 @@ class _HTMLToText(HTMLParser):
         self._output: list[str] = []
         self._skip = 0  # nesting depth of <script>/<style>
         self._in_li = False
-        self._in_th_td = False
         self._list_counter = 0
         self._after_newline = True
+        self._links: list[dict[str, Any]] = []
+        self._tables: list[dict[str, Any]] = []
 
     def _emit(self, text: str) -> None:
         if self._skip > 0:
@@ -102,6 +144,34 @@ class _HTMLToText(HTMLParser):
     def _maybe_newline(self) -> None:
         if self._output and not self._output[-1].endswith("\n"):
             self._emit("\n")
+
+    def _current_table(self) -> dict[str, Any] | None:
+        return self._tables[-1] if self._tables else None
+
+    def _start_table_row(self, table: dict[str, Any]) -> None:
+        if table["row_active"]:
+            self._end_table_row(table)
+        self._maybe_newline()
+        self._emit("| ")
+        table["row_active"] = True
+        table["cell_count"] = 0
+        table["row_is_header"] = table["thead_depth"] > 0 or table["rows_seen"] == 0
+        table["in_cell"] = False
+        table["cell_tag"] = None
+
+    def _end_table_row(self, table: dict[str, Any]) -> None:
+        if not table["row_active"]:
+            return
+        cell_count = max(1, table["cell_count"])
+        self._emit(" |\n")
+        if table["row_is_header"] and not table["header_separator_emitted"]:
+            self._emit("|" + "---|" * cell_count + "\n")
+            table["header_separator_emitted"] = True
+        table["rows_seen"] += 1
+        table["row_active"] = False
+        table["cell_count"] = 0
+        table["in_cell"] = False
+        table["cell_tag"] = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag_low = tag.lower()
@@ -127,10 +197,48 @@ class _HTMLToText(HTMLParser):
             self._list_counter += 1
             self._in_li = True
             self._emit("  - ")
-        elif tag_low in ("th", "td"):
-            self._in_th_td = True
-        elif tag_low == "tr":
+        elif tag_low == "a":
+            href = next((value for name, value in attrs if name.lower() == "href"), None)
+            href = href.strip() if href else ""
+            if not href or href.startswith("#") or href.lower().startswith("javascript:"):
+                href = ""
+            if self._links:
+                self._links[-1]["nested"] = True
+            self._links.append({"href": href, "start": len(self._output), "nested": False})
+        elif tag_low == "table":
             self._maybe_newline()
+            self._tables.append(
+                {
+                    "rows_seen": 0,
+                    "row_active": False,
+                    "cell_count": 0,
+                    "row_is_header": False,
+                    "header_separator_emitted": False,
+                    "thead_depth": 0,
+                    "in_cell": False,
+                    "cell_tag": None,
+                }
+            )
+        elif tag_low == "thead":
+            table = self._current_table()
+            if table is not None:
+                table["thead_depth"] += 1
+        elif tag_low == "tr":
+            table = self._current_table()
+            if table is not None:
+                self._start_table_row(table)
+            else:
+                self._maybe_newline()
+        elif tag_low in ("th", "td"):
+            table = self._current_table()
+            if table is not None:
+                if not table["row_active"]:
+                    self._start_table_row(table)
+                if table["cell_count"] > 0:
+                    self._emit(" | ")
+                table["cell_count"] += 1
+                table["in_cell"] = True
+                table["cell_tag"] = tag_low
         elif tag_low in ("ol", "ul"):
             self._maybe_newline()
             self._list_counter = 0
@@ -145,19 +253,47 @@ class _HTMLToText(HTMLParser):
             return
         if self._skip > 0:
             return
+        if tag_low == "a":
+            if not self._links:
+                return
+            link = self._links.pop()
+            href = link["href"]
+            if not href or link["nested"]:
+                return
+            text = "".join(self._output[link["start"]:])
+            if not text.strip():
+                return
+            self._output[link["start"]:] = [f"[{text}]({href})"]
+            return
         if tag_low == "li":
             self._in_li = False
             self._emit("\n")
         elif tag_low == "p":
             self._emit("\n")
         elif tag_low in ("th", "td"):
-            self._in_th_td = False
-            self._emit("  ")
+            table = self._current_table()
+            if table is not None and table["cell_tag"] == tag_low:
+                table["in_cell"] = False
+                table["cell_tag"] = None
         elif tag_low == "tr":
-            self._emit("\n")
+            table = self._current_table()
+            if table is not None:
+                self._end_table_row(table)
+            else:
+                self._emit("\n")
+        elif tag_low == "thead":
+            table = self._current_table()
+            if table is not None:
+                table["thead_depth"] = max(0, table["thead_depth"] - 1)
+        elif tag_low == "table":
+            table = self._current_table()
+            if table is not None:
+                self._end_table_row(table)
+                self._tables.pop()
+                self._maybe_newline()
         elif tag_low == "blockquote":
             self._emit("\n")
-        elif tag_low in ("h1", "h2", "h3", "h4", "h5", "h6", "a"):
+        elif tag_low in ("h1", "h2", "h3", "h4", "h5", "h6"):
             pass  # no trailing newline needed
 
     def handle_data(self, data: str) -> None:
@@ -165,6 +301,9 @@ class _HTMLToText(HTMLParser):
             return
         text = re.sub(r"\s+", " ", data).strip()
         if text:
+            table = self._current_table()
+            if table is not None and table["row_active"] and table["in_cell"]:
+                text = text.replace("|", r"\|")
             self._emit(text)
 
     def handle_entityref(self, name: str) -> None:
@@ -242,32 +381,61 @@ async def search_articles(query: str, limit: int = 5) -> list[dict[str, Any]]:
 
 
 @mcp.tool()
-async def get_article(article_id: int) -> dict[str, Any]:
+async def get_article(article_id: int, offset: int = 0) -> dict[str, Any]:
     """Get full content of a UniFi documentation article by its numeric ID.
 
     Args:
         article_id: Numeric article ID (e.g. 360043360253 for "UniFi Recovery Mode").
+        offset: Optional character offset for retrieving a continuation page.
     """
-    data = await _api_get(f"/en-us/articles/{article_id}.json")
-    if "error" in data:
-        return data
+    cache_key = f"article:{article_id}"
+    cached_article = _cached(cache_key)
+    if cached_article is None:
+        data = await _api_get(f"/en-us/articles/{article_id}.json")
+        if "error" in data:
+            return data
 
-    article = data.get("article", data)
-    body_html = article.get("body", "")
-    content = html_to_text(body_html)
+        article = data.get("article", data)
+        body_html = article.get("body", "")
+        cached_article = {
+            "id": article.get("id", article_id),
+            "title": article.get("title", article.get("name", "")),
+            "url": article.get("html_url", ""),
+            "updated_at": article.get("updated_at", ""),
+            "content": html_to_text(body_html),
+        }
+        _set_cache(cache_key, cached_article)
+
+    full_content = cached_article["content"]
+    result = {
+        "id": cached_article["id"],
+        "title": cached_article["title"],
+        "url": cached_article["url"],
+        "updated_at": cached_article["updated_at"],
+        "content": full_content,
+    }
+
+    if offset > 0:
+        start = max(0, offset)
+        page_content = full_content[start : start + MAX_CONTENT_CHARS]
+        remaining = max(0, len(full_content) - start - len(page_content))
+        result["content"] = page_content
+        result["offset"] = start
+        result["remaining_chars"] = remaining
+        next_offset = start + len(page_content)
+        result["continuation_note"] = (
+            f"{remaining} characters remain; call get_article(article_id={article_id}, "
+            f"offset={next_offset}) for the next page."
+            if remaining
+            else "0 characters remain."
+        )
+        return result
 
     truncated = False
-    if len(content) > MAX_CONTENT_CHARS:
-        content = content[:MAX_CONTENT_CHARS] + "\n\n[... content truncated at 12,000 characters ...]"
+    if len(full_content) > MAX_CONTENT_CHARS:
+        result["content"] = full_content[:MAX_CONTENT_CHARS] + "\n\n[... content truncated at 12,000 characters ...]"
         truncated = True
 
-    result = {
-        "id": article.get("id", article_id),
-        "title": article.get("title", article.get("name", "")),
-        "url": article.get("html_url", ""),
-        "updated_at": article.get("updated_at", ""),
-        "content": content,
-    }
     if truncated:
         result["truncated"] = True
 
@@ -281,11 +449,10 @@ async def list_categories() -> list[dict[str, Any]]:
     if cached is not None:
         return cached
 
-    data = await _api_get("/en-us/categories.json", {"per_page": 50})
-    if "error" in data:
-        return [data]
+    cats = await _paginate("/en-us/categories.json", {"per_page": 100}, "categories")
+    if isinstance(cats, dict):
+        return [cats]
 
-    cats = data.get("categories", [])
     out = [
         {
             "id": c["id"],
@@ -315,10 +482,9 @@ async def list_sections(category_id: int = 0) -> list[dict[str, Any]]:
     if cached is not None:
         sections = cached
     else:
-        data = await _api_get("/en-us/sections.json", {"per_page": 100})
-        if "error" in data:
-            return [data]
-        sections = data.get("sections", [])
+        sections = await _paginate("/en-us/sections.json", {"per_page": 100}, "sections")
+        if isinstance(sections, dict):
+            return [sections]
         _set_cache(cache_key, sections)
 
     out = [

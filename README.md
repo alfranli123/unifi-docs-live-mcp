@@ -15,7 +15,7 @@ Every tool call hits Ubiquiti's public Zendesk Help Center REST API at request t
 | Tool | Description | Parameters |
 |---|---|---|
 | `search_articles` | Full-text search across all articles | `query` (str), `limit` (int, default 5) |
-| `get_article` | Full plain-text content of one article | `article_id` (int) |
+| `get_article` | Full plain-text content of one article | `article_id` (int), optional `offset` (int) for 12,000-character continuation pages |
 | `list_categories` | List documentation categories | — |
 | `list_sections` | List sections, optionally filtered by category | `category_id` (int, 0 = all) |
 | `list_section_articles` | List articles in a section | `section_id` (int), `limit` (int, default 30) |
@@ -85,7 +85,9 @@ The client calls `search_articles("recovery mode")`, gets the article ID, calls 
 - **FastMCP** (official `mcp` Python SDK), stdio transport
 - **httpx** for async HTTP
 - **stdlib `html.parser`** for HTML → readable text (no heavy dependencies)
-- 10-minute in-memory TTL cache; 20s request timeout; content truncated at 12,000 chars with a marker
+- stdlib `html.parser` preserves HTTP links as Markdown and renders article tables as Markdown tables
+- 10-minute in-memory TTL cache; 20s request timeout; default content truncated at 12,000 chars with a marker; pass `offset` to retrieve continuation pages with remaining-character notes
+- category and section listings follow Zendesk pagination (up to 10 pages)
 - Errors return structured `{"error": ..., "status": ...}` objects instead of raising
 
 ## API endpoints used
